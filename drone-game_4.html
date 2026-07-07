@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Дрон над полем</title>
+<style>
+  :root{
+    --sky-top:#16233a;
+    --sky-bottom:#4a6b8a;
+    --field:#43592b;
+    --field-dark:#33441f;
+    --accent:#e8722c;
+    --danger:#d6402f;
+    --hud-bg:rgba(10,16,26,0.72);
+    --text:#eee6d6;
+  }
+  *{box-sizing:border-box;}
+  html,body{
+    margin:0;padding:0;height:100%;
+    background:#0a0f18;
+    display:flex;align-items:center;justify-content:center;
+    font-family:'Courier New',monospace;
+    color:var(--text);
+    overflow:hidden;
+  }
+  #wrap{
+    position:relative;
+    width:100%;
+    max-width:900px;
+    aspect-ratio:900/460;
+    border:2px solid #2b3b2b;
+    border-radius:6px;
+    box-shadow:0 0 0 6px #0a0f18, 0 20px 50px rgba(0,0,0,0.6);
+    overflow:hidden;
+    touch-action:none;
+    user-select:none;
+  }
+  canvas{
+    display:block;
+    width:100%;
+    height:100%;
+  }
+  #hud{
+    position:absolute;
+    top:10px;left:14px;
+    font-size:20px;
+    letter-spacing:1px;
+    text-shadow:0 2px 4px rgba(0,0,0,0.7);
+    pointer-events:none;
+  }
+  #hud .best{
+    font-size:13px;
+    opacity:0.75;
+    display:block;
+    margin-top:2px;
+  }
+  .overlay{
+    position:absolute;inset:0;
+    display:flex;flex-direction:column;
+    align-items:center;justify-content:center;
+    background:linear-gradient(180deg, rgba(10,16,26,0.55), rgba(10,16,26,0.85));
+    text-align:center;
+    padding:20px;
+    gap:10px;
+  }
+  .overlay h1{
+    font-size:clamp(22px,4vw,34px);
+    margin:0;
+    letter-spacing:2px;
+    color:var(--text);
+    text-shadow:0 3px 0 rgba(0,0,0,0.4);
+  }
+  .overlay .accent{color:var(--accent);}
+  .overlay p{
+    margin:0;
+    font-size:14px;
+    opacity:0.85;
+    max-width:460px;
+    line-height:1.5;
+  }
+  .btn{
+    margin-top:8px;
+    padding:10px 26px;
+    background:var(--accent);
+    color:#1a1206;
+    border:none;
+    border-radius:3px;
+    font-family:inherit;
+    font-weight:bold;
+    font-size:16px;
+    letter-spacing:1px;
+    cursor:pointer;
+    box-shadow:0 4px 0 #a4551d;
+    transition:transform .05s;
+  }
+  .btn:active{transform:translateY(3px);box-shadow:0 1px 0 #a4551d;}
+  .hidden{display:none !important;}
+  #gameover .score-final{
+    font-size:24px;
+    color:var(--accent);
+    letter-spacing:1px;
+  }
+  .hint{
+    position:absolute;
+    bottom:10px;left:0;right:0;
+    text-align:center;
+    font-size:11px;
+    opacity:0.55;
+    pointer-events:none;
+    letter-spacing:1px;
+  }
+</style>
+</head>
+<body>
+
+<div id="wrap">
+  <canvas id="game" width="900" height="460"></canvas>
+
+  <div id="hud" class="hidden">
+    РАХУНОК: <span id="score">0</span>
+    <span class="best">РЕКОРД: <span id="best">0</span></span>
+  </div>
+
+  <div id="start" class="overlay">
+    <h1>ДРОН НАД <span class="accent">ПОЛЕМ</span></h1>
+    <p>Обминай стовпи, не зачепи корів, що пасуться, ухиляйся від ракет ППО
+       та бережись мисливця з рушницею, який час від часу вискакує з кущів.
+       Після 1000 очок почнеться кукурудзяне поле — доведеться пролітати над високими стеблами,
+       не зачепивши їх, і водночас ухилятися від ракет та пострілів мисливців.
+       Тримай <b>пробіл</b>, клікай мишею або тапай екран, щоб набирати висоту — відпусти, щоб знижуватись.</p>
+    <button class="btn" id="startBtn">У ПОЛІТ</button>
+  </div>
+
+  <div id="gameover" class="overlay hidden">
+    <h1>ДРОН <span class="accent">ЗБИТО</span></h1>
+    <div class="score-final">Рахунок: <span id="finalScore">0</span></div>
+    <p id="newBestMsg" class="hidden">Новий рекорд!</p>
+    <button class="btn" id="retryBtn">ЩЕ РАЗ</button>
+  </div>
+
+  <div class="hint">SPACE / КЛІК / ТАП — підйом</div>
+</div>
+
+<script>
+(function(){
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const GROUND_H = 70;
+  const groundY = H - GROUND_H;
+
+  const startScreen = document.getElementById('start');
+  const gameoverScreen = document.getElementById('gameover');
+  const hud = document.getElementById('hud');
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const finalScoreEl = document.getElementById('finalScore');
+  const newBestMsg = document.getElementById('newBestMsg');
+  const startBtn = document.getElementById('startBtn');
+  const retryBtn = document.getElementById('retryBtn');
+
+  let best = 0;
+  let state = 'idle'; // idle, playing, dead
+  let score = 0;
+  let frame = 0;
+  let speed = 4.2;
+  let thrusting = false;
+
+  const drone = {
+    x: 130,
+    y: H/2,
+    vy: 0,
+    r: 20,
+    tilt: 0
+  };
+
+  let obstacles = [];
+  let bullets = [];
+  let spawnTimer = 0;
+  let particles = [];
+  let clouds = [];
+  let hills = [];
+  let cornPhase = false;
+  let banner = { text: '', timer: 0 };
+
+  const CORN_START_SCORE = 1000;
+
+  function initBackground(){
+    clouds = [];
+    for(let i=0;i<5;i++){
+      clouds.push({x: Math.random()*W, y: 30+Math.random()*90, s: 0.6+Math.random()*0.8, speed: 0.3+Math.random()*0.3});
+    }
+    hills = [];
+    for(let i=0;i<6;i++){
+      hills.push({x: i*220, w: 220, h: 20+Math.random()*20});
+    }
+  }
+  initBackground();
+
+  function reset(){
+    score = 0;
+    frame = 0;
+    speed = 4.2;
+    drone.y = H/2;
+    drone.vy = 0;
+    drone.tilt = 0;
+    obstacles = [];
+    bullets = [];
+    particles = [];
+    spawnTimer = 60;
+    cornPhase = false;
+    banner = { text: '', timer: 0 };
+  }
+
+  function spawnObstacle(){
+    const roll = Math.random();
+    const difficulty = Math.min(score/400, 1);
+
+    if(cornPhase){
+      // in the cornfield: tall corn stalks replace poles/cows,
+      // missiles and hunters keep coming to keep the player on edge
+      if(roll < 0.55){
+        const h = 150 + Math.random()*(90 + difficulty*40);
+        obstacles.push({type:'corn', x: W+30, w: 46, h: h, passed:false, sway: Math.random()*Math.PI*2});
+      } else if(roll < 0.8){
+        const targetY = 60 + Math.random()*(groundY-160);
+        obstacles.push({
+          type:'missile',
+          x: W+30,
+          y: groundY-10,
+          w: 30, h: 12,
+          vy: -(2.2+Math.random()*1.6+difficulty*1.2),
+          vx: -(speed*1.35),
+          targetY: targetY,
+          passed:false,
+          trail: []
+        });
+      } else {
+        obstacles.push({
+          type:'hunter',
+          x: W+30,
+          w: 40,
+          h: 56,
+          passed:false,
+          fireTimer: 45 + Math.random()*20,
+          fired:false
+        });
+      }
+      return;
+    }
+
+    if(roll < 0.3){
+      // pole from ground
+      const h = 90 + Math.random()*(150 + difficulty*60);
+      obstacles.push({type:'pole', x: W+30, w: 34, h: h, passed:false});
+    } else if(roll < 0.55){
+      // cow grazing on ground
+      obstacles.push({type:'cow', x: W+30, w: 46, h: 34, passed:false, bob: Math.random()*Math.PI*2});
+    } else if(roll < 0.8){
+      // missile PVO launched from ground, flies up/diagonally
+      const targetY = 60 + Math.random()*(groundY-160);
+      obstacles.push({
+        type:'missile',
+        x: W+30,
+        y: groundY-10,
+        w: 30, h: 12,
+        vy: -(2.2+Math.random()*1.6+difficulty*1.2),
+        vx: -(speed*1.35),
+        targetY: targetY,
+        passed:false,
+        trail: []
+      });
+    } else {
+      // hunter popping out of the bushes, fires once after a short delay
+      obstacles.push({
+        type:'hunter',
+        x: W+30,
+        w: 40,
+        h: 56,
+        passed:false,
+        fireTimer: 45 + Math.random()*20,
+        fired:false
+      });
+    }
+  }
+
+  function rectsOverlap(ax,ay,aw,ah,bx,by,bw,bh){
+    return ax < bx+bw && ax+aw > bx && ay < by+bh && ay+ah > by;
+  }
+
+  function update(){
+    frame++;
+    speed = 4.2 + Math.min(score/60, 5.5);
+
+    // drone physics
+    if(thrusting){
+      drone.vy -= 0.55;
+    } else {
+      drone.vy += 0.42;
+    }
+    drone.vy = Math.max(-7, Math.min(7, drone.vy));
+    drone.y += drone.vy;
+    drone.tilt = Math.max(-0.35, Math.min(0.5, drone.vy*0.07));
+
+    if(drone.y - drone.r < 6){ drone.y = drone.r+6; drone.vy = 0; }
+    if(drone.y + drone.r > groundY){ die(); return; }
+
+    // spawn
+    spawnTimer -= 1;
+    if(spawnTimer <= 0){
+      spawnObstacle();
+      const base = cornPhase ? 70 - Math.min(score/12, 35) : 95 - Math.min(score/8, 45);
+      spawnTimer = base + Math.random()*(cornPhase ? 26 : 40);
+    }
+
+    if(!cornPhase && score >= CORN_START_SCORE){
+      cornPhase = true;
+      banner = { text: 'КУКУРУДЗЯНЕ ПОЛЕ!', timer: 150 };
+    }
+    if(banner.timer > 0) banner.timer -= 1;
+
+    // update obstacles
+    for(const o of obstacles){
+      if(o.type === 'missile'){
+        o.x += o.vx;
+        o.y += (o.targetY - o.y) * 0.02 + o.vy*0.02;
+        o.trail.push({x:o.x, y:o.y});
+        if(o.trail.length > 8) o.trail.shift();
+      } else {
+        o.x -= speed;
+      }
+      if(o.type === 'cow') o.bob += 0.1;
+      if(o.type === 'corn') o.sway += 0.06;
+
+      if(o.type === 'hunter'){
+        o.fireTimer -= 1;
+        if(!o.fired && o.fireTimer <= 0 && o.x < W - 20){
+          o.fired = true;
+          const gunY = groundY - o.h + 18;
+          bullets.push({
+            x: o.x - 14, y: gunY,
+            w: 14, h: 4,
+            vx: -(speed*2.4 + 4)
+          });
+        }
+      }
+
+      // scoring
+      if(!o.passed && o.x + o.w < drone.x - drone.r){
+        o.passed = true;
+        score += o.type === 'missile' ? 15 : (o.type === 'hunter' ? 12 : (o.type === 'corn' ? 8 : 10));
+      }
+
+      // collision
+      let hit = false;
+      if(o.type === 'pole' || o.type === 'corn'){
+        hit = rectsOverlap(drone.x-drone.r, drone.y-drone.r, drone.r*2, drone.r*2,
+                            o.x, groundY-o.h, o.w, o.h);
+      } else if(o.type === 'cow'){
+        const cy = groundY - o.h + Math.sin(o.bob)*3;
+        hit = rectsOverlap(drone.x-drone.r, drone.y-drone.r, drone.r*2, drone.r*2,
+                            o.x, cy, o.w, o.h);
+      } else if(o.type === 'missile'){
+        hit = rectsOverlap(drone.x-drone.r*0.8, drone.y-drone.r*0.8, drone.r*1.6, drone.r*1.6,
+                            o.x, o.y, o.w, o.h);
+      } else if(o.type === 'hunter'){
+        hit = rectsOverlap(drone.x-drone.r, drone.y-drone.r, drone.r*2, drone.r*2,
+                            o.x, groundY-o.h, o.w, o.h);
+      }
+      if(hit){ die(); return; }
+    }
+    obstacles = obstacles.filter(o => o.x > -60 && (o.y === undefined || o.y < H+60));
+
+    // update bullets
+    for(const b of bullets){
+      b.x += b.vx;
+      const hit = rectsOverlap(drone.x-drone.r*0.8, drone.y-drone.r*0.8, drone.r*1.6, drone.r*1.6,
+                                b.x, b.y-b.h/2, b.w, b.h);
+      if(hit){ die(); return; }
+    }
+    bullets = bullets.filter(b => b.x > -40);
+
+    // background
+    for(const c of clouds){
+      c.x -= c.speed;
+      if(c.x < -80) c.x = W+80;
+    }
+    for(const h of hills){
+      h.x -= speed*0.35;
+      if(h.x < -h.w) h.x += hills.length*220;
+    }
+
+    score += 0.06;
+    scoreEl.textContent = Math.floor(score);
+  }
+
+  function die(){
+    if(state !== 'playing') return;
+    state = 'dead';
+    hud.classList.add('hidden');
+    const finalS = Math.floor(score);
+    if(finalS > best){
+      best = finalS;
+      newBestMsg.classList.remove('hidden');
+    } else {
+      newBestMsg.classList.add('hidden');
+    }
+    bestEl.textContent = best;
+    finalScoreEl.textContent = finalS;
+    gameoverScreen.classList.remove('hidden');
+  }
+
+  // ---- drawing ----
+  function drawSky(){
+    const g = ctx.createLinearGradient(0,0,0,groundY);
+    g.addColorStop(0, '#16233a');
+    g.addColorStop(1, '#5a7a94');
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,W,groundY);
+
+    // sun glow
+    ctx.save();
+    const rg = ctx.createRadialGradient(W-140,90,10,W-140,90,140);
+    rg.addColorStop(0,'rgba(255,200,120,0.55)');
+    rg.addColorStop(1,'rgba(255,200,120,0)');
+    ctx.fillStyle = rg;
+    ctx.fillRect(0,0,W,groundY);
+    ctx.restore();
+
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    for(const c of clouds){
+      ctx.beginPath();
+      ctx.ellipse(c.x, c.y, 30*c.s, 12*c.s, 0, 0, Math.PI*2);
+      ctx.ellipse(c.x+20*c.s, c.y+5*c.s, 22*c.s, 10*c.s, 0, 0, Math.PI*2);
+      ctx.ellipse(c.x-20*c.s, c.y+4*c.s, 20*c.s, 9*c.s, 0, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+
+  function drawGround(){
+    ctx.fillStyle = cornPhase ? '#5a4a26' : '#33441f';
+    ctx.fillRect(0, groundY, W, GROUND_H);
+    ctx.fillStyle = cornPhase ? '#6b5a2e' : '#43592b';
+    for(const h of hills){
+      ctx.beginPath();
+      ctx.moveTo(h.x, groundY);
+      ctx.quadraticCurveTo(h.x+h.w/2, groundY-h.h, h.x+h.w, groundY);
+      ctx.fill();
+    }
+    // furrow lines
+    ctx.strokeStyle = 'rgba(0,0,0,0.15)';
+    ctx.lineWidth = 2;
+    const off = (frame*speed*0.5) % 40;
+    for(let x=-40; x<W+40; x+=40){
+      ctx.beginPath();
+      ctx.moveTo(x-off, groundY+10);
+      ctx.lineTo(x-off-16, H);
+      ctx.stroke();
+    }
+
+    // low background corn haze along the horizon during the cornfield phase
+    if(cornPhase){
+      ctx.fillStyle = 'rgba(150,160,50,0.35)';
+      const off2 = (frame*speed*0.3) % 18;
+      for(let x=-18; x<W+18; x+=18){
+        ctx.beginPath();
+        ctx.moveTo(x-off2, groundY);
+        ctx.lineTo(x-off2+4, groundY-14-Math.sin((x+frame)*0.05)*4);
+        ctx.lineTo(x-off2+8, groundY);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawCorn(o){
+    const baseY = groundY;
+    const topY = baseY - o.h;
+    const stalkXs = [o.x+4, o.x+16, o.x+28, o.x+40];
+    stalkXs.forEach((sx, i)=>{
+      const sway = Math.sin(o.sway + i*1.3) * 5;
+      const stalkH = o.h - i*6;
+      const sy = baseY - stalkH;
+      // stalk
+      ctx.strokeStyle = '#4f7a2a';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(sx, baseY);
+      ctx.quadraticCurveTo(sx+sway*0.5, sy+stalkH*0.5, sx+sway, sy);
+      ctx.stroke();
+      // leaves
+      ctx.strokeStyle = '#5f9a34';
+      ctx.lineWidth = 6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(sx+sway*0.4, sy+stalkH*0.35);
+      ctx.quadraticCurveTo(sx+sway*0.4-18, sy+stalkH*0.3, sx+sway*0.4-26, sy+stalkH*0.5);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(sx+sway*0.6, sy+stalkH*0.55);
+      ctx.quadraticCurveTo(sx+sway*0.6+18, sy+stalkH*0.5, sx+sway*0.6+26, sy+stalkH*0.7);
+      ctx.stroke();
+      ctx.lineCap = 'butt';
+      // corn cob
+      ctx.save();
+      ctx.translate(sx+sway*0.8, sy+stalkH*0.22);
+      ctx.rotate(sway*0.03);
+      ctx.fillStyle = '#e8c85a';
+      roundRect(ctx, -4, 0, 8, 20, 4);
+      ctx.fill();
+      ctx.restore();
+      // tassel on top
+      ctx.strokeStyle = '#c9a94a';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(sx+sway, sy);
+      ctx.lineTo(sx+sway-4, sy-12);
+      ctx.moveTo(sx+sway, sy);
+      ctx.lineTo(sx+sway+2, sy-14);
+      ctx.moveTo(sx+sway, sy);
+      ctx.lineTo(sx+sway+6, sy-10);
+      ctx.stroke();
+    });
+  }
+
+  function drawPole(o){
+    const x = o.x, h = o.h, w = o.w;
+    const y = groundY - h;
+    ctx.fillStyle = '#6b5a44';
+    ctx.fillRect(x + w/2 - 4, y, 8, h);
+    ctx.fillStyle = '#8a7458';
+    ctx.fillRect(x, y, w, 12);
+    ctx.strokeStyle = '#4a3d2c';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x+4,y+2); ctx.lineTo(x+w-4,y+10);
+    ctx.moveTo(x+w-4,y+2); ctx.lineTo(x+4,y+10);
+    ctx.stroke();
+  }
+
+  function drawCow(o){
+    const y = groundY - o.h + Math.sin(o.bob)*3;
+    const x = o.x;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.font = `${o.h+14}px serif`;
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('🐄', -4, o.h+8);
+    ctx.restore();
+  }
+
+  function drawMissile(o){
+    // smoke trail
+    ctx.save();
+    for(let i=0;i<o.trail.length;i++){
+      const p = o.trail[i];
+      const a = (i/o.trail.length) * 0.35;
+      ctx.fillStyle = `rgba(200,200,200,${a})`;
+      ctx.beginPath();
+      ctx.arc(p.x+o.w*0.15, p.y+o.h/2, 3+i*0.5, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    const ang = Math.atan2(o.vy, o.vx);
+    ctx.save();
+    ctx.translate(o.x+o.w/2, o.y+o.h/2);
+    ctx.rotate(ang);
+
+    const L = o.w, Hh = o.h;
+
+    // exhaust flame
+    const flick = 0.7 + Math.random()*0.3;
+    ctx.fillStyle = 'rgba(255,180,60,0.9)';
+    ctx.beginPath();
+    ctx.moveTo(-L/2, -Hh*0.3);
+    ctx.lineTo(-L/2 - 10*flick, 0);
+    ctx.lineTo(-L/2, Hh*0.3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,240,150,0.9)';
+    ctx.beginPath();
+    ctx.moveTo(-L/2, -Hh*0.16);
+    ctx.lineTo(-L/2 - 5*flick, 0);
+    ctx.lineTo(-L/2, Hh*0.16);
+    ctx.closePath();
+    ctx.fill();
+
+    // fins
+    ctx.fillStyle = '#7a7f85';
+    ctx.beginPath();
+    ctx.moveTo(-L/2+4, -Hh*0.3);
+    ctx.lineTo(-L/2-2, -Hh*0.9);
+    ctx.lineTo(-L/2+10, -Hh*0.3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(-L/2+4, Hh*0.3);
+    ctx.lineTo(-L/2-2, Hh*0.9);
+    ctx.lineTo(-L/2+10, Hh*0.3);
+    ctx.closePath();
+    ctx.fill();
+
+    // cylindrical body
+    const bodyGrad = ctx.createLinearGradient(0,-Hh/2,0,Hh/2);
+    bodyGrad.addColorStop(0, '#e8e8ec');
+    bodyGrad.addColorStop(0.5, '#b8bcc4');
+    bodyGrad.addColorStop(1, '#8b8f96');
+    ctx.fillStyle = bodyGrad;
+    roundRect(ctx, -L/2+6, -Hh/2, L*0.6, Hh, Hh/2);
+    ctx.fill();
+
+    // nose cone
+    ctx.fillStyle = '#d6402f';
+    ctx.beginPath();
+    ctx.moveTo(L/2, 0);
+    ctx.lineTo(L*0.12, -Hh/2);
+    ctx.lineTo(L*0.12, Hh/2);
+    ctx.closePath();
+    ctx.fill();
+
+    // stripe
+    ctx.strokeStyle = '#4a4d52';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-L*0.05, -Hh/2);
+    ctx.lineTo(-L*0.05, Hh/2);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawBullet(b){
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,230,140,0.9)';
+    ctx.fillRect(b.x, b.y-1.5, b.w, 3);
+    ctx.fillStyle = '#fff6d8';
+    ctx.beginPath();
+    ctx.arc(b.x+b.w, b.y, 2.5, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawHunter(o){
+    const baseY = groundY;
+    const x = o.x;
+    // bush
+    ctx.fillStyle = '#2f4a1e';
+    ctx.beginPath();
+    ctx.ellipse(x+o.w/2, baseY+6, o.w*0.62, 20, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = '#3d5c28';
+    ctx.beginPath();
+    ctx.ellipse(x+o.w/2-8, baseY, o.w*0.4, 16, 0, 0, Math.PI*2);
+    ctx.ellipse(x+o.w/2+10, baseY+2, o.w*0.4, 15, 0, 0, Math.PI*2);
+    ctx.fill();
+
+    if(!o.fired || o.fireTimer > -40){
+      const hy = baseY - o.h;
+      // legs hidden in bush, torso + head visible
+      ctx.fillStyle = '#4a5a3a';
+      roundRect(ctx, x+o.w/2-8, hy+22, 16, 20, 3);
+      ctx.fill();
+      // head
+      ctx.fillStyle = '#d9a06b';
+      ctx.beginPath();
+      ctx.arc(x+o.w/2, hy+16, 8, 0, Math.PI*2);
+      ctx.fill();
+      // hat
+      ctx.fillStyle = '#5a4530';
+      ctx.beginPath();
+      ctx.ellipse(x+o.w/2, hy+10, 10, 4, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.fillRect(x+o.w/2-6, hy+2, 12, 8);
+      // rifle
+      ctx.strokeStyle = '#2a2a2a';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(x+o.w/2-6, hy+24);
+      ctx.lineTo(x-14, hy+18);
+      ctx.stroke();
+      ctx.fillStyle = '#6b4a30';
+      ctx.fillRect(x+o.w/2-10, hy+22, 10, 5);
+
+      // muzzle flash right when firing
+      if(o.fired && o.fireTimer > -6){
+        ctx.fillStyle = 'rgba(255,220,120,0.9)';
+        ctx.beginPath();
+        ctx.arc(x-16, hy+18, 6, 0, Math.PI*2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawDrone(){
+    ctx.save();
+    ctx.translate(drone.x, drone.y);
+    ctx.rotate(drone.tilt);
+
+    // propeller blur
+    const spin = frame*0.9;
+    ctx.strokeStyle = 'rgba(230,230,230,0.5)';
+    ctx.lineWidth = 2;
+    [[-16,-10],[16,-10]].forEach(([px,py])=>{
+      ctx.beginPath();
+      ctx.ellipse(px, py, 13, 4, spin, 0, Math.PI*2);
+      ctx.stroke();
+    });
+
+    // arms
+    ctx.strokeStyle = '#2c2c2c';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-16,-10); ctx.lineTo(-6,2);
+    ctx.moveTo(16,-10); ctx.lineTo(6,2);
+    ctx.stroke();
+
+    // body
+    ctx.fillStyle = '#3a3f47';
+    roundRect(ctx, -13, -4, 26, 16, 5);
+    ctx.fill();
+    ctx.fillStyle = '#e8722c';
+    roundRect(ctx, -6, -1, 12, 6, 2);
+    ctx.fill();
+
+    // camera
+    ctx.fillStyle = '#1a1a1a';
+    ctx.beginPath();
+    ctx.arc(0, 9, 4, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function roundRect(ctx,x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    ctx.closePath();
+  }
+
+  function draw(){
+    drawSky();
+    drawGround();
+    for(const o of obstacles){
+      if(o.type==='pole') drawPole(o);
+      else if(o.type==='cow') drawCow(o);
+      else if(o.type==='hunter') drawHunter(o);
+      else if(o.type==='corn') drawCorn(o);
+      else drawMissile(o);
+    }
+    for(const b of bullets) drawBullet(b);
+    drawDrone();
+
+    if(banner.timer > 0){
+      const a = Math.min(1, banner.timer/40) * Math.min(1, (150-banner.timer)/20 + 0.3);
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, a));
+      ctx.font = 'bold 32px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(10,16,26,0.55)';
+      ctx.fillRect(W/2-220, H/2-60, 440, 50);
+      ctx.fillStyle = '#e8c85a';
+      ctx.fillText(banner.text, W/2, H/2-24);
+      ctx.restore();
+      ctx.textAlign = 'left';
+    }
+  }
+
+  function loop(){
+    if(state === 'playing'){
+      update();
+    } else {
+      // idle ambient background motion
+      for(const c of clouds){ c.x -= c.speed*0.5; if(c.x<-80) c.x=W+80; }
+    }
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  function startGame(){
+    reset();
+    state = 'playing';
+    startScreen.classList.add('hidden');
+    gameoverScreen.classList.add('hidden');
+    hud.classList.remove('hidden');
+    scoreEl.textContent = '0';
+    bestEl.textContent = best;
+  }
+
+  startBtn.addEventListener('click', startGame);
+  retryBtn.addEventListener('click', startGame);
+
+  function setThrust(v){
+    thrusting = v;
+  }
+
+  window.addEventListener('keydown', (e)=>{
+    if(e.code === 'Space'){
+      e.preventDefault();
+      setThrust(true);
+      if(state !== 'playing') startGame();
+    }
+  });
+  window.addEventListener('keyup', (e)=>{
+    if(e.code === 'Space') setThrust(false);
+  });
+
+  canvas.addEventListener('mousedown', ()=>{ setThrust(true); if(state!=='playing' && state!=='dead') startGame(); });
+  window.addEventListener('mouseup', ()=> setThrust(false));
+
+  canvas.addEventListener('touchstart', (e)=>{
+    e.preventDefault();
+    setThrust(true);
+    if(state === 'idle') startGame();
+  }, {passive:false});
+  window.addEventListener('touchend', ()=> setThrust(false));
+
+  draw();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
